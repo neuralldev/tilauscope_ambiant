@@ -214,9 +214,17 @@ volatile bool saveCalibrationRequested = false;
 
 static void requestCalibrationSave() { saveCalibrationRequested = true; }
 
+// Heap insuffisante pour construire le JSON : nouvel essai apres ce delai, et non
+// a chaque tour de loop() (1 ms). loop() seulement.
+#define SAVE_RETRY_MS 2000
+static uint32_t saveDeferredAt = 0;
+static bool     saveDeferred   = false;
+
 void audioPendingSaveService()
 {
     if (!saveCalibrationRequested) return;
+    if (saveDeferred && (millis() - saveDeferredAt) < SAVE_RETRY_MS) return;
+    saveDeferred = false;
     saveCalibrationRequested = false;   // avant l'ecriture : une demande
     saveCalibrationToFile();            // concurrente re-arme le drapeau
 }
@@ -1507,6 +1515,17 @@ bool saveCalibrationToFile()
     writeCalibrationProfile(doc, "empty", emptyCalibration);
     writeCalibrationProfile(doc, "maillard", maillardCalibration);
     calibProfileUnlock();
+
+    // Une allocation ratee laisse un document incomplet mais serialisable, que
+    // measureJson() ne detecte pas : il remplacerait un bon fichier et le profil
+    // serait rejete au boot suivant. On garde l'ancien et on reessaie plus tard.
+    if (doc.overflowed()) {
+        Serial.println("Audio process - Not enough heap to save calibration, retrying later.");
+        saveDeferred   = true;
+        saveDeferredAt = millis();
+        requestCalibrationSave();
+        return false;
+    }
 
     Serial.printf("Audio process - Saving calibration to %s...\n", CALIBRATION_FILE);
 
