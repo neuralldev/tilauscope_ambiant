@@ -98,6 +98,11 @@ extern float filter_state[2];
 #define COMMAND_DEBUG_ON            0x0010  // Active la verbosité série étendue
 #define COMMAND_DEBUG_OFF           0x0011  // Désactive la verbosité série étendue
 #define COMMAND_GET_CONFIDENCE      0x0021  // Imprime confidencePct au port série
+// Simulation de la sonde d'ambiance (valeurs sinusoidales a la place du BME280).
+// Jamais active au boot : uniquement sur demande explicite (commande SIM de
+// TilauScope), non persistee. Acceptee meme si l'I2S n'a pas demarre.
+#define COMMAND_AMBIENT_SIM_ON      0x0030
+#define COMMAND_AMBIENT_SIM_OFF     0x0031
 
 // Réglage utilisateur de la confiance (score composite), en %. Commande absolue et
 // idempotente : 0x0100 + pct(0-100). Ex: 0x0100+80=0x0150 -> confidencePct=80.
@@ -252,6 +257,9 @@ extern volatile bool monitorAudioFatal;
 // monitor morte ou impossible a creer) : publie #TILAU_SELFTEST error=<reason>
 // et libere selftestRequested, sinon toute calibration resterait refusee.
 void audioSelftestAbort(const char *reason);
+
+// Implemente dans main.cpp (no-op en build TILAU_AUDIO_ONLY, sans BME280).
+void ambientSetSimulation(bool on);
 
 #endif  // defined(TILAUONAUDIO_H)
 

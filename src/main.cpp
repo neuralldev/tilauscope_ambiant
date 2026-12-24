@@ -60,7 +60,10 @@ bool previous = true;              // used in test mode only
 #ifndef TILAU_AUDIO_ONLY
 Adafruit_BME280 bme;               // BME280 sensor object
 NimBLECharacteristic *envDataChar; // Pointer to the BLE Characteristic for ambiant data
-bool simulation = false;           // Flag to indicate if simulation mode is active (sensor failure)
+bool bmeFound = false;             // BME280 detecte et configure au boot
+// Simulation ambiance : uniquement sur commande BLE (0x0030/0x0031, verbe SIM/NOSIM
+// de TilauScope), jamais automatique. Ecrite et lue sur la pile NimBLE (coeur 0).
+volatile bool simulation = false;
 
 Adafruit_Sensor *bme_temp;
 Adafruit_Sensor *bme_pressure;
@@ -82,6 +85,37 @@ typedef struct __attribute__((packed))
 } EnvData;
 
 sensors_event_t temp_event, pressure_event, humidity_event;
+
+// Mode Normal (lecture périodique automatique), T x2, P x16, H x2, IIR x4, 500 ms.
+static void bmeConfigure()
+{
+  bme.setSampling(
+      Adafruit_BME280::MODE_NORMAL,
+      Adafruit_BME280::SAMPLING_X2,   // Température
+      Adafruit_BME280::SAMPLING_X16,  // Pression (haute résolution)
+      Adafruit_BME280::SAMPLING_X2,   // Humidité
+      Adafruit_BME280::FILTER_X4,
+      Adafruit_BME280::STANDBY_MS_500);
+}
+
+// La lib Adafruit ne remonte ni les erreurs I2C ni un capteur en veille. Apres une
+// micro-coupure de son alim, le BME280 repart en veille et rend ses valeurs de
+// reset (0x80000), que la compensation change en une temperature plausible mais
+// figee (~25 °C). On relit donc le mode (ctrl_meas 0xF4) avant chaque mesure et on
+// reconfigure au besoin. Tache hote NimBLE : seule utilisatrice du bus I2C apres setup().
+static uint8_t bmeAddress = BME280_ADDRESS;
+static bool bmeReady()
+{
+  Wire.beginTransmission(bmeAddress);
+  Wire.write(0xF4);
+  if (Wire.endTransmission() != 0 || Wire.requestFrom(bmeAddress, (uint8_t)1) != 1)
+    return false;                      // capteur debranche ou bus en erreur
+  if ((Wire.read() & 0x03) == 0x03)
+    return true;                       // mode normal
+  Serial.println("BME280 was reset: reconfiguring, reading skipped");
+  bmeConfigure();
+  return false;                        // premiere mesure valable a la lecture suivante
+}
 
 // --- Characteristic Callbacks (Handles READ request) ---
 class EnvironmentDataCallbacks : public NimBLECharacteristicCallbacks
@@ -108,6 +142,13 @@ class EnvironmentDataCallbacks : public NimBLECharacteristicCallbacks
       hum_f = 77.1 + cos(millis() / 7000.0) * 3.0;
       press_f = 990.4 + sin(millis() / 10000.0) * 5.0;
       alt_f = 1013 + cos(millis() / 4000.0) * 2.5;
+    }
+    else if (!bmeFound || !bmeReady())
+    {
+      // Pas de BME280, ou BME280 muet / tout juste reinitialise : aucune mesure.
+      // Les NaN passent par la sentinelle ci-dessous, que tilauambient.py lit comme "pas de valeur" (-1 sur
+      // les courbes, carte ambiance inchangee), jamais comme 0.
+      temp_f = hum_f = press_f = alt_f = NAN;
     }
     else
     {
@@ -160,8 +201,9 @@ class EnvironmentDataCallbacks : public NimBLECharacteristicCallbacks
     pCharacteristic->setValue(reinterpret_cast<uint8_t *>(&data), sizeof(EnvData));
     // pCharacteristic->setValue((uint8_t *)&data, sizeof(EnvData));
 
-    // Print current values to the Serial Monitor
-    if (!(isCalibrated && crackCounterStatus))
+    // Print current values to the Serial Monitor (rien sans mesure valide :
+    // la sentinelle afficherait -3276.8 a chaque lecture)
+    if (data.temp_x10 != INT16_MIN && !(isCalibrated && crackCounterStatus))
       Serial.printf("T: %.1f °C | H: %.1f %% | P: %.1f hPa | A: %.1f masl | Checksum: 0x%02X\n",
                     (float)data.temp_x10 / 10.0, (float)data.hum_x10 / 10.0, (float)data.press_x10 / 10.0, (float)data.alt_x10 / 10.0, data.checksum);
   }
@@ -229,6 +271,20 @@ class ServerCallbacks : public NimBLEServerCallbacks
 };
 
 // --- Setup ---
+// Commande BLE 0x0030/0x0031 (cf. monaudio.cpp). Valeurs simulees uniquement
+// sur demande : un BME280 absent ne doit jamais produire de fausses mesures.
+void ambientSetSimulation(bool on)
+{
+#ifndef TILAU_AUDIO_ONLY
+  simulation = on;
+  Serial.printf("Ambient simulation %s (BME280 %s)\n", on ? "ON" : "OFF",
+                bmeFound ? "present" : "absent");
+#else
+  (void)on;
+  Serial.println("Ambient simulation unavailable: audio-only build");
+#endif
+}
+
 void setup()
 {
 #if defined(TILAU_AUDIO_STREAM)
@@ -280,31 +336,25 @@ void setup()
     // Try alternate I2C address if primary fails
     if (!bme.begin(BME280_ADDRESS_ALTERNATE))
     {
-      Serial.println("BME280 not detected no secondary, enter simulation mode");
-      simulation = true; // Set simulation flag if sensor initialization fails
+      Serial.println("BME280 not detected on secondary address: no ambient data (SIM command to simulate)");
     }
     else
     {
       Serial.println("BME280 found on alternate address (0x76)");
+      bmeAddress = BME280_ADDRESS_ALTERNATE;
+      bmeFound = true;
     }
   }
   else
   {
     Serial.println("BME280 found on main address (0x77)");
+    bmeFound = true;
   }
-  if (!simulation)
+  if (bmeFound)
   {
     Serial.println("Setting BME280 explicit configuration...");
 
-    // Configurer le capteur pour une lecture stable et complète
-    bme.setSampling(
-        Adafruit_BME280::MODE_NORMAL,   // Mode Normal (lecture périodique automatique)
-        Adafruit_BME280::SAMPLING_X2,   // Température sursampling x2
-        Adafruit_BME280::SAMPLING_X16,  // Pression sursampling x16 (Haute résolution)
-        Adafruit_BME280::SAMPLING_X2,   // Humidité sursampling x2
-        Adafruit_BME280::FILTER_X4,     // Filtre IIR x4 (pour améliorer la stabilité)
-        Adafruit_BME280::STANDBY_MS_500 // Intervalle de 500ms entre les lectures
-    );
+    bmeConfigure();
     Serial.println("BME280 configured for stable operation.");
     bme_temp = bme.getTemperatureSensor();
     bme_pressure = bme.getPressureSensor();
@@ -537,4 +587,8 @@ void loop()
   doorService();
 #endif
   updateStatusLed();
+  // Rendre la main : sans blocage, loop() affame la tache idle du coeur 1, seule a
+  // liberer la pile (12 ko) des taches epinglees qui se suppriment (calibrateTask),
+  // et dispute le CPU a calibrateTask (meme priorite).
+  vTaskDelay(1);
 }

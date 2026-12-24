@@ -92,7 +92,10 @@ float coeffs[5];
 // Buffers FFT — FIX #10 : FFT_SIZE réduit à 256 (défini dans .h)
 // static pour éviter l'allocation sur la stack task
 // ---------------------------------------------------------------------------
-static float fft_input[FFT_SIZE * 2];   // complexe : réel + imaginaire entrelacés
+// Aligné sur 16 : la FFT ESP32-S3 (dsps_fft2r_fc32_aes3_) charge par ee.ldf.64.ip, qui
+// ignore les bits de poids faible de l'adresse. Un float[] n'est garanti que sur 4 :
+// un simple changement d'édition de liens pourrait fausser le spectre sans erreur.
+static float fft_input[FFT_SIZE * 2] __attribute__((aligned(16)));   // complexe : réel + imaginaire entrelacés
 static float fft_window[FFT_SIZE];
 
 esp_err_t initFFT();
@@ -264,6 +267,34 @@ static volatile bool             resumeSamplingOnAbort     = false;
 // le numero a change : une pause suivie d'une reprise (barriere de calibration
 // avortee) continue la meme session au lieu d'effacer un FC deja confirme.
 static volatile uint32_t         detectionSession          = 0;
+
+// Etat d'avant la calibration, restaure si elle echoue avant d'avoir lu la moindre
+// frame (creation de tache, FFT, heap) : une panne d'allocation ne doit ni
+// invalider des profils valides ni couper la detection. Rempli par
+// startCalibrationNow() ; les profils eux-memes n'ont pas encore ete touches.
+static struct {
+    bool     empty;
+    bool     maillard;
+    int32_t  counter;
+    uint32_t statsCount;
+} calibRollback = {};
+
+static void rollbackCalibration(const char *reason)
+{
+    emptyCalibrated    = calibRollback.empty;
+    maillardCalibrated = calibRollback.maillard;
+    isCalibrated       = calibRollback.empty && calibRollback.maillard;
+    requestCalibrationSave();   // annule l'invalidation persistee au lancement
+    portENTER_CRITICAL(&crack_mux);
+    crack_counter = calibRollback.counter;
+    portEXIT_CRITICAL(&crack_mux);
+    stats.crack_count = calibRollback.statsCount;
+    calibrating = false;
+    const bool resume = resumeSamplingOnAbort && isCalibrated;
+    crackCounterStatus = resume;
+    Serial.printf("Calibration aborted (%s): previous calibration kept%s\n",
+                  reason, resume ? ", detection resumed" : "");
+}
 
 static float sortedPercentile(const float *sorted, size_t count, float percentile)
 {
@@ -464,8 +495,8 @@ void calibrateTask(void *pvParameters)
     Serial.printf("\n>>> Calibration DSP %s - maintenir le bruit de fond cible\n", targetName);
 
     if (initFFT() != ESP_OK) {
-        Serial.println("Calibration: FFT init failed, abort.");
-        isCalibrated = false; calibrating = false; calibrateTaskHandle = NULL;
+        calibrateTaskHandle = NULL;
+        rollbackCalibration("FFT init failed");
         vTaskDelete(NULL); return;
     }
 
@@ -482,7 +513,8 @@ void calibrateTask(void *pvParameters)
                       (unsigned)maxFrames, (unsigned)(maxFrames * sizeof(float)));
         heap_caps_free(raw); heap_caps_free(fluxValues); heap_caps_free(crestValues);
         heap_caps_free(rmsValues);
-        isCalibrated = false; calibrating = false; calibrateTaskHandle = NULL;
+        calibrateTaskHandle = NULL;
+        rollbackCalibration("heap alloc failed");
         vTaskDelete(NULL); return;
     }
 
@@ -799,14 +831,13 @@ static void startCalibrationNow(CalibrationTarget target)
         }
     }
 
-    // Etat d'avant, restaure si la tache ne peut pas etre creee : un echec
-    // d'allocation ne doit ni invalider des profils valides ni couper la detection.
-    const bool prevEmpty    = emptyCalibrated;
-    const bool prevMaillard = maillardCalibrated;
+    // Etat d'avant, restaure par rollbackCalibration().
+    calibRollback.empty    = emptyCalibrated;
+    calibRollback.maillard = maillardCalibrated;
     portENTER_CRITICAL(&crack_mux);
-    const int32_t prevCounter = crack_counter;
+    calibRollback.counter = crack_counter;
     portEXIT_CRITICAL(&crack_mux);
-    const uint32_t prevStatsCount = stats.crack_count;
+    calibRollback.statsCount = stats.crack_count;
 
     calibrating = true;
     calibrationTarget = target;
@@ -841,21 +872,7 @@ static void startCalibrationNow(CalibrationTarget target)
         &calibrateTaskHandle,
         1
     );
-    if (res != pdPASS) {
-        emptyCalibrated    = prevEmpty;
-        maillardCalibrated = prevMaillard;
-        isCalibrated       = prevEmpty && prevMaillard;
-        requestCalibrationSave();   // annule l'invalidation persistee plus haut
-        portENTER_CRITICAL(&crack_mux);
-        crack_counter = prevCounter;
-        portEXIT_CRITICAL(&crack_mux);
-        stats.crack_count = prevStatsCount;
-        calibrating = false;
-        const bool resume = resumeSamplingOnAbort && isCalibrated;
-        crackCounterStatus = resume;
-        Serial.printf("Failed to create calibrate task! Previous calibration kept%s\n",
-                      resume ? ", detection resumed" : "");
-    }
+    if (res != pdPASS) rollbackCalibration("task creation failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,6 +1018,14 @@ void monitorAudioTask(void *pvParameters)
             }
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
+        }
+
+        // STOP puis START recus entre deux hops : l'etat OFF n'a jamais ete vu ici.
+        // Sans ce test, l'ancienne session continuerait (FC deja confirme, plancher
+        // et historique conserves) avec un compteur remis a zero.
+        if (was_counting && session != detectionSession) {
+            Serial.printf("#TILAU_AUDIO stop ms=%lu cracks=%u\n", millis(), stats.crack_count);
+            was_counting = false;
         }
 
         // Active : on s'apprête à lire le bus I2S — interdit la calibration concurrente
@@ -1222,10 +1247,19 @@ void AudioDataCallbacks::onWrite(NimBLECharacteristic *pCharacteristic, NimBLECo
         return;
     }
 
+    // Simulation ambiance : independante de l'acquisition audio.
+    if (cmd.command == COMMAND_AMBIENT_SIM_ON || cmd.command == COMMAND_AMBIENT_SIM_OFF) {
+        ambientSetSimulation(cmd.command == COMMAND_AMBIENT_SIM_ON);
+        return;
+    }
+
     // COMMAND_AUDIO_SELFTEST doit passer meme sans acquisition initialisee :
     // c'est precisement la panne qu'il sert a diagnostiquer (l'ancien retour
     // anticipe rendait le message error=i2s_not_started inatteignable).
-    if (!audioStarted && cmd.command != COMMAND_AUDIO_SELFTEST) {
+    // Idem SAMPLINGSTATUS : son #TILAU_BUILD est le ping du preflight banc, qui
+    // sinon conclut a tort a un mauvais port ou un mauvais firmware.
+    if (!audioStarted && cmd.command != COMMAND_AUDIO_SELFTEST &&
+        cmd.command != COMMAND_SAMPLINGSTATUS) {
         Serial.printf("Audio process - audio hardware not started, command 0x%04X ignored\n",
                       cmd.command);
         return;
