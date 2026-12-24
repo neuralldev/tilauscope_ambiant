@@ -17,7 +17,7 @@ TilauScope Ambiant is an ESP32-S3 Bluetooth Low Energy (BLE) peripheral used nex
 - **Compact frames**: packed little-endian structures with fixed-point scaling and an additive checksum.
 - **Status LED**: onboard WS2812 RGB LED shows advertising, connection, detection and calibration.
 - **Persistent calibration**: the two calibration profiles are stored in LittleFS and restored at boot.
-- **Simulation mode**: if the BME280 is missing, the ambient characteristic returns synthetic values.
+- **Simulation mode**: synthetic ambient values on request, never automatically.
 
 ## Hardware
 
@@ -98,7 +98,7 @@ All frames are little-endian, start with header `0x5555` and end with footer `0x
 | header | temp_x10 (int16) | hum_x10 (int16) | press_x10 (int32, hPa) | alt_x10 (int32, m) | checksum | footer |
 |--------|------------------|-----------------|------------------------|--------------------|----------|--------|
 
-Divide the values by 10 to get °C, %RH, hPa and metres.
+Divide the values by 10 to get °C, %RH, hPa and metres. When the BME280 is missing or a measurement is invalid, the field holds a sentinel instead: `INT16_MIN` (temperature, humidity) or `INT32_MIN` (pressure, altitude). Treat it as "no value".
 
 ### Audio frame (9 bytes, READ)
 
@@ -131,6 +131,7 @@ Divide the values by 10 to get °C, %RH, hPa and metres.
 | `0x0007`       | Acquisition self-test (~2 s): prints `#TILAU_SELFTEST frames=… rms=… peak=…` |
 | `0x0010` / `0x0011` | Verbose serial debug on / off |
 | `0x0021`       | Print the confidence threshold |
+| `0x0030` / `0x0031` | Ambient simulation on / off (not saved, off at boot and when the last client disconnects) |
 | `0x0100 + pct` | Set the confidence threshold to pct % (0–100), saved with the calibration |
 
 Answers are printed on the serial port only. Write with response if you need to know the command was received.
@@ -152,7 +153,9 @@ First crack itself is reported on the serial port (`#TILAU_FC candidate …`, `#
 
 ## Simulation mode
 
-If the BME280 is not found at boot, the ambient characteristic returns smooth sinusoidal values instead of measurements, so the BLE link and the client parsing can be tested without the sensor. The boot log then shows `BME280 not detected no secondary, enter simulation mode`.
+Command `0x0030` makes the ambient characteristic return smooth sinusoidal values, so the BLE link and the client parsing can be tested without relying on the sensor. It works with or without a BME280. `0x0031` goes back to normal. The setting is not saved: simulation is always off after a reboot, it stops when the last BLE client disconnects, and it is not available in the `wroom32d` build.
+
+Without a BME280 and without simulation, the ambient frame carries the "no value" sentinels.
 
 ## First-crack detection algorithm
 
