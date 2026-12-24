@@ -171,8 +171,8 @@ class EnvironmentDataCallbacks : public NimBLECharacteristicCallbacks
     // Mesure invalide (NaN/inf) : convertir NaN en entier est un comportement
     // indefini, le client recevrait des valeurs arbitraires avec un checksum
     // valide. On envoie une sentinelle sur les quatre champs ; temp_x10 =
-    // INT16_MIN sort de la plage plausible de tilauambient.py, qui rejette
-    // alors toute la lecture.
+    // INT16_MIN est reconnu par tilauambient.py (NO_SENSOR_TEMP_X10), qui
+    // marque alors toute la lecture comme invalide.
     if (isfinite(temp_f) && isfinite(hum_f) && isfinite(press_f) && isfinite(alt_f) &&
         fabsf(temp_f) < 3000.0f && fabsf(hum_f) < 3000.0f)
     {
@@ -254,6 +254,13 @@ class ServerCallbacks : public NimBLEServerCallbacks
     Serial.printf("BLE client disconnected: handle=%u reason=%d clients=%u/%u\n",
                   connInfo.getConnHandle(), reason, connectedClientCount,
                   CONFIG_BT_NIMBLE_MAX_CONNECTIONS);
+
+#ifndef TILAU_AUDIO_ONLY
+    // Rien dans la trame ne distingue une valeur simulée : sans client, la
+    // simulation s'arrête, sinon la session suivante l'enregistrerait comme mesure.
+    if (connectedClientCount == 0 && simulation)
+      ambientSetSimulation(false);
+#endif
 
     // Après toute déconnexion il existe au moins une place. L'autre client,
     // s'il est encore connecté, reste pleinement opérationnel.

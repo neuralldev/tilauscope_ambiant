@@ -353,9 +353,15 @@ esp_err_t audioHwInit()
     return ESP_OK;
 }
 
+// Timeout fini : si le bus se bloque, l'appelant doit revoir ses drapeaux (STOP,
+// barriere de calibration, fin d'auto-test). Un buffer DMA arrive toutes les 16 ms.
+// Sur timeout, i2s_read() rend ESP_OK avec *n_read = 0 : tester les deux.
+static const uint32_t I2S_READ_TIMEOUT_MS = 100;
+
 esp_err_t audioReadHop(int32_t *buf, size_t n_samples, size_t *n_read)
 {
-    return i2s_read(I2S_PORT, buf, n_samples * sizeof(int32_t), n_read, portMAX_DELAY);
+    return i2s_read(I2S_PORT, buf, n_samples * sizeof(int32_t), n_read,
+                    pdMS_TO_TICKS(I2S_READ_TIMEOUT_MS));
 }
 
 
@@ -649,6 +655,14 @@ void calibrateTask(void *pvParameters)
             Serial.println("  -> verifier la chaine micro avec COMMAND_AUDIO_SELFTEST (0x0007).");
         heap_caps_free(fluxValues); heap_caps_free(crestValues);
         heap_caps_free(rmsValues);
+        if (framesSeen == 0) {
+            // Bus I2S bloque : rien n'a ete mesure, les profils precedents restent
+            // valables. Depuis le timeout de audioReadHop(), la barriere passe dans
+            // ce cas au lieu d'annuler la demande.
+            calibrateTaskHandle = NULL;
+            rollbackCalibration("no I2S data");
+            vTaskDelete(NULL); return;
+        }
         calibProfileLock();
         if (target == CALIBRATION_EMPTY) emptyCalibration = AudioStats{};
         else                             maillardCalibration = AudioStats{};
@@ -990,6 +1004,9 @@ void monitorAudioTask(void *pvParameters)
     bool     was_counting = false;
     uint32_t frames_seen = 0;
     uint32_t session = 0;              // detectionSession de la session en cours
+    // Total de la session pour la ligne `stop` : START et la calibration remettent
+    // stats.crack_count a 0 avant que cette tache n'ait imprime la fin de session.
+    uint32_t session_cracks = 0;
     FCState  paused_fc_state = FC_STATE_IDLE;
 
     // Infinite task: idle when not counting, never exit (else loop() respawns it).
@@ -1011,7 +1028,7 @@ void monitorAudioTask(void *pvParameters)
             }
             monitorAudioIdle = true;   // I2S bus released : calibrate() may proceed
             if (was_counting) {
-                Serial.printf("#TILAU_AUDIO stop ms=%lu cracks=%u\n", millis(), stats.crack_count);
+                Serial.printf("#TILAU_AUDIO stop ms=%lu cracks=%u\n", millis(), session_cracks);
                 was_counting = false;
                 paused_fc_state = fcState;   // repris si la meme session redemarre
                 fcState = FC_STATE_IDLE;
@@ -1024,7 +1041,7 @@ void monitorAudioTask(void *pvParameters)
         // Sans ce test, l'ancienne session continuerait (FC deja confirme, plancher
         // et historique conserves) avec un compteur remis a zero.
         if (was_counting && session != detectionSession) {
-            Serial.printf("#TILAU_AUDIO stop ms=%lu cracks=%u\n", millis(), stats.crack_count);
+            Serial.printf("#TILAU_AUDIO stop ms=%lu cracks=%u\n", millis(), session_cracks);
             was_counting = false;
         }
 
@@ -1052,6 +1069,7 @@ void monitorAudioTask(void *pvParameters)
         }
         if (!was_counting) {
             session = detectionSession;
+            session_cracks = 0;
             memset(frame_raw, 0, sizeof(frame_raw));
             memset(frame_bp , 0, sizeof(frame_bp));
             memset(prev_mag , 0, sizeof(prev_mag));
@@ -1146,6 +1164,7 @@ void monitorAudioTask(void *pvParameters)
             int32_t val = crack_counter;
             portEXIT_CRITICAL(&crack_mux);
             stats.crack_count = (uint32_t)val;  // mirror for logs
+            session_cracks    = (uint32_t)val;
             last_onset_ms = now;
         }
         fcUpdate(now, onset, last_onset_ms);
