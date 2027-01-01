@@ -58,6 +58,10 @@ The BME280 is powered at **3.3 V**, never 5 V: SDA/SCL must stay at 3.3 V logic.
 
 Pictures: [ESP32-S3 board](include/boardesp32.jpg), [BME280](include/bme280.png), [ICS-43434](include/ICS-43434.jpg).
 
+## Download
+
+Compiled firmware is on the [releases page](https://github.com/neuralldev/tilauscope_ambiant/releases/latest): one zip for the ESP32-S3 probe, one for the ESP32-WROOM-32D (audio only). The release notes give the flashing command for each board.
+
 ## Build and flash
 
 PlatformIO project, Arduino-ESP32 2.0.x (espressif32 6.x, legacy I2S driver). Three environments:
